@@ -47,7 +47,8 @@ pub enum BootPayload {
     },
 }
 
-/// A single boot method variant (either Chainload or Direct EFI Stub), optionally supporting Slot A/B.
+/// A single boot method variant (either Chainload or Direct EFI Stub), optionally supporting Slot A/B
+/// or paired EL1/EL2 Linux boot payloads.
 #[derive(Clone, Debug)]
 pub struct MethodVariant {
     pub label: String,
@@ -56,6 +57,10 @@ pub struct MethodVariant {
     pub slot_a: BootPayload,
     pub slot_b: Option<BootPayload>,
     pub drivers: Vec<String>,
+    pub el2_payload: Option<BootPayload>,
+    pub el2_source_id: Option<String>,
+    pub el2_version: Option<String>,
+    pub el2_drivers: Vec<String>,
 }
 
 impl MethodVariant {
@@ -70,6 +75,43 @@ impl MethodVariant {
             }
         }
         &self.slot_a
+    }
+
+    pub fn payload_for(&self, slot: AndroidSlot, linux_el2: bool) -> &BootPayload {
+        if linux_el2 {
+            if let Some(ref p) = self.el2_payload {
+                return p;
+            }
+        }
+        self.payload_for_slot(slot)
+    }
+
+    pub fn source_id_for(&self, linux_el2: bool) -> &str {
+        if linux_el2 {
+            if let Some(ref s) = self.el2_source_id {
+                return s.as_str();
+            }
+        }
+        &self.source_id
+    }
+
+    pub fn version_for(&self, linux_el2: bool) -> &str {
+        if linux_el2 {
+            if let Some(ref v) = self.el2_version {
+                if !v.is_empty() {
+                    return v.as_str();
+                }
+            }
+        }
+        &self.version
+    }
+
+    pub fn drivers_for(&self, linux_el2: bool) -> &[String] {
+        if linux_el2 && self.el2_payload.is_some() {
+            &self.el2_drivers
+        } else {
+            &self.drivers
+        }
     }
 }
 
@@ -135,7 +177,24 @@ impl BootEntry {
     }
 
     pub fn active_payload(&self, cfg: &BootConfig) -> &BootPayload {
-        self.active_variant(cfg).payload_for_slot(cfg.android_slot)
+        self.active_variant(cfg)
+            .payload_for(cfg.android_slot, cfg.linux_el2)
+    }
+
+    pub fn active_source_id(&self, cfg: &BootConfig) -> &str {
+        self.active_variant(cfg).source_id_for(cfg.linux_el2)
+    }
+
+    pub fn active_version(&self, cfg: &BootConfig) -> &str {
+        self.active_variant(cfg).version_for(cfg.linux_el2)
+    }
+
+    pub fn active_drivers(&self, cfg: &BootConfig) -> &[String] {
+        self.active_variant(cfg).drivers_for(cfg.linux_el2)
+    }
+
+    pub fn has_paired_el2(&self, cfg: &BootConfig) -> bool {
+        self.active_variant(cfg).el2_payload.is_some()
     }
 
     pub fn active_supports_ab(&self, cfg: &BootConfig) -> bool {
@@ -455,6 +514,10 @@ fn parse_bls_entry(
         slot_a: payload,
         slot_b: None,
         drivers,
+        el2_payload: None,
+        el2_source_id: None,
+        el2_version: None,
+        el2_drivers: Vec::new(),
     };
 
     let subtitle = if !version.is_empty() {
@@ -619,7 +682,255 @@ fn merge_ab_entries(raw: Vec<ParsedRawEntry>) -> Vec<BootEntry> {
     merged
 }
 
-/// Step 2 of grouping: merge Chainload + Direct EFI Stub entries of the same OS (Android / Linux)
+fn is_el2_linux_entry(entry: &BootEntry) -> bool {
+    if entry.kind != OsKind::Linux || entry.chainload.is_some() {
+        return false;
+    }
+    let Some(ref v) = entry.direct else {
+        return false;
+    };
+    let id_low = entry.id.to_ascii_lowercase();
+    let src_low = v.source_id.to_ascii_lowercase();
+    let title_low = entry.title.to_ascii_lowercase();
+    if id_low.contains("el2")
+        || id_low.contains("slbounce")
+        || id_low.contains("-kvm")
+        || id_low.contains("_kvm")
+        || src_low.contains("el2")
+        || src_low.contains("slbounce")
+        || src_low.contains("-kvm")
+        || src_low.contains("_kvm")
+        || title_low.contains("el2")
+        || title_low.contains("slbounce")
+        || title_low.contains("(kvm)")
+        || title_low.contains(" kvm")
+    {
+        return true;
+    }
+    if v.drivers
+        .iter()
+        .any(|d| d.to_ascii_lowercase().contains("slbounce"))
+    {
+        return true;
+    }
+    if let BootPayload::Linux {
+        devicetree: Some(ref dtb),
+        ..
+    } = v.slot_a
+    {
+        if dtb.to_ascii_lowercase().contains("el2") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_fallback_linux_entry(entry: &BootEntry) -> bool {
+    if entry.id.to_ascii_lowercase().contains("fallback")
+        || entry.id.to_ascii_lowercase().contains("rescue")
+        || entry.title.to_ascii_lowercase().contains("fallback")
+        || entry.title.to_ascii_lowercase().contains("rescue")
+    {
+        return true;
+    }
+    if let Some(ref v) = entry.direct {
+        if let BootPayload::Linux {
+            initrd: Some(ref rd),
+            ..
+        } = v.slot_a
+        {
+            let low = rd.to_ascii_lowercase();
+            return low.contains("fallback") || low.contains("rescue");
+        }
+    }
+    false
+}
+
+fn normalize_linux_el_key(s: &str) -> String {
+    let mut work = s.trim().to_ascii_lowercase();
+    if let Some(stripped) = work.strip_suffix(".conf") {
+        work = String::from(stripped);
+    }
+    for marker in [
+        "(el2/kvm)",
+        "(el1/qhee)",
+        "(el2)",
+        "(el1)",
+        "(kvm)",
+        "(qhee)",
+        "(slbounce)",
+        "-el2",
+        "_el2",
+        " el2",
+        "-el1",
+        "_el1",
+        " el1",
+        "-kvm",
+        "_kvm",
+        " kvm",
+        "-qhee",
+        "_qhee",
+        " qhee",
+        "-slbounce",
+        "_slbounce",
+        " slbounce",
+    ] {
+        work = work.replace(marker, "");
+    }
+    let mut out = String::with_capacity(work.len());
+    let mut prev_sep = true;
+    for ch in work.chars() {
+        let is_sep = ch == ' ' || ch == '-' || ch == '_';
+        if is_sep {
+            if !prev_sep {
+                out.push('-');
+                prev_sep = true;
+            }
+        } else {
+            out.push(ch);
+            prev_sep = false;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn clean_linux_el_title(title: &str) -> String {
+    let mut cur = title.trim();
+    loop {
+        let low = cur.to_ascii_lowercase();
+        let mut trimmed_len = None;
+        for suffix in [
+            " (el1/qhee)",
+            " (el2/kvm)",
+            " (el1)",
+            " (el2)",
+            " (qhee)",
+            " (kvm)",
+            " (slbounce)",
+            " - el1",
+            " - el2",
+            " - qhee",
+            " - kvm",
+            " el1",
+            " el2",
+            "-el1",
+            "-el2",
+        ] {
+            if low.ends_with(suffix) {
+                trimmed_len = Some(cur.len() - suffix.len());
+                break;
+            }
+        }
+        if let Some(new_len) = trimmed_len {
+            let next = cur[..new_len].trim_end();
+            if next.is_empty() {
+                break;
+            }
+            cur = next;
+        } else {
+            break;
+        }
+    }
+    if cur.is_empty() {
+        String::from(title)
+    } else {
+        String::from(cur)
+    }
+}
+
+fn linux_kernel_path(entry: &BootEntry) -> Option<&str> {
+    let v = entry.direct.as_ref()?;
+    match v.slot_a {
+        BootPayload::Linux { ref kernel, .. } => Some(kernel.as_str()),
+        _ => None,
+    }
+}
+
+/// Step 2 of grouping: merge paired Linux EL1 + EL2 BLS entries (same distro/volume) into one card
+/// controlled by the right-pane `Privilege Level [E]` switch.
+fn merge_linux_el_pairs(entries: Vec<BootEntry>) -> Vec<BootEntry> {
+    let mut out: Vec<BootEntry> = Vec::new();
+
+    for entry in entries {
+        if entry.kind == OsKind::Linux && entry.direct.is_some() && entry.chainload.is_none() {
+            let entry_is_el2 = is_el2_linux_entry(&entry);
+            let entry_fb = is_fallback_linux_entry(&entry);
+            let entry_id_key = normalize_linux_el_key(&entry.id);
+            let entry_title_key = normalize_linux_el_key(&entry.title);
+            let entry_kpath = linux_kernel_path(&entry);
+
+            if let Some(existing) = out.iter_mut().find(|e| {
+                if e.kind != OsKind::Linux
+                    || e.fs_handle != entry.fs_handle
+                    || e.direct.is_none()
+                    || e.chainload.is_some()
+                {
+                    return false;
+                }
+                if e.direct.as_ref().is_none_or(|d| d.el2_payload.is_some()) {
+                    return false;
+                }
+                if is_el2_linux_entry(e) == entry_is_el2 || is_fallback_linux_entry(e) != entry_fb
+                {
+                    return false;
+                }
+                let e_id_key = normalize_linux_el_key(&e.id);
+                let e_title_key = normalize_linux_el_key(&e.title);
+                let id_match = !e_id_key.is_empty() && e_id_key == entry_id_key;
+                let title_match = !e_title_key.is_empty() && e_title_key == entry_title_key;
+                let kernel_match = match (linux_kernel_path(e), entry_kpath) {
+                    (Some(k1), Some(k2)) => k1.eq_ignore_ascii_case(k2),
+                    _ => false,
+                };
+                id_match || title_match || kernel_match
+            }) {
+                let existing_is_el2 = is_el2_linux_entry(existing);
+
+                if !existing_is_el2 {
+                    // Existing is EL1, incoming is EL2
+                    if let (Some(ref mut base), Some(incoming_direct)) =
+                        (&mut existing.direct, entry.direct)
+                    {
+                        base.el2_payload = Some(incoming_direct.slot_a);
+                        base.el2_source_id = Some(incoming_direct.source_id);
+                        base.el2_version = Some(incoming_direct.version);
+                        base.el2_drivers = incoming_direct.drivers;
+                    }
+                    existing.title = clean_linux_el_title(&existing.title);
+                    existing.sort_key = existing.sort_key.clone().min(entry.sort_key);
+                    existing.subtitle = format!("EL1/EL2 | {}", existing.volume_label);
+                } else {
+                    // Existing is EL2, incoming is EL1 -> promote incoming EL1 as base and attach EL2
+                    let existing_sort = existing.sort_key.clone();
+                    let existing_direct = existing
+                        .direct
+                        .take()
+                        .expect("existing direct checked above");
+                    let mut promoted = entry;
+                    if let Some(ref mut base) = promoted.direct {
+                        base.el2_payload = Some(existing_direct.slot_a);
+                        base.el2_source_id = Some(existing_direct.source_id);
+                        base.el2_version = Some(existing_direct.version);
+                        base.el2_drivers = existing_direct.drivers;
+                    }
+                    promoted.title = clean_linux_el_title(&promoted.title);
+                    promoted.sort_key = promoted.sort_key.clone().min(existing_sort);
+                    promoted.subtitle = format!("EL1/EL2 | {}", promoted.volume_label);
+                    *existing = promoted;
+                }
+                continue;
+            }
+        }
+        out.push(entry);
+    }
+
+    out
+}
+
+/// Step 3 of grouping: merge Chainload + Direct EFI Stub entries of the same OS (Android / Linux)
 /// into ONE clean sidebar card so users switch Boot Method cleanly in the right-hand OS Settings pane.
 fn merge_os_methods(entries: Vec<BootEntry>) -> Vec<BootEntry> {
     let mut out: Vec<BootEntry> = Vec::new();
@@ -770,6 +1081,10 @@ pub fn discover_entries() -> DiscoveryResult {
                 },
                 slot_b: None,
                 drivers: Vec::new(),
+                el2_payload: None,
+                el2_source_id: None,
+                el2_version: None,
+                el2_drivers: Vec::new(),
             };
 
             base_entries.push(BootEntry {
@@ -825,6 +1140,10 @@ pub fn discover_entries() -> DiscoveryResult {
                     },
                     slot_b: None,
                     drivers: Vec::new(),
+                    el2_payload: None,
+                    el2_source_id: None,
+                    el2_version: None,
+                    el2_drivers: Vec::new(),
                 };
                 raw_bls.push(ParsedRawEntry {
                     entry: BootEntry {
@@ -852,9 +1171,11 @@ pub fn discover_entries() -> DiscoveryResult {
     }
     raw_entries.sort_by(|a, b| a.sort_key.cmp(&b.sort_key).then_with(|| a.id.cmp(&b.id)));
 
-    // Build Grouped list (merge A/B slots + merge Chainload/Direct Stub per OS!)
+    // Build Grouped list (merge A/B slots + merge Linux EL1/EL2 pairs + merge Chainload/Direct Stub per OS!)
     let mut grouped_entries = base_entries;
-    grouped_entries.extend(merge_os_methods(merge_ab_entries(raw_bls)));
+    grouped_entries.extend(merge_os_methods(merge_linux_el_pairs(merge_ab_entries(
+        raw_bls,
+    ))));
     grouped_entries.sort_by(|a, b| a.sort_key.cmp(&b.sort_key).then_with(|| a.id.cmp(&b.id)));
 
     DiscoveryResult {

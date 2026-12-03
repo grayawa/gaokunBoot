@@ -29,6 +29,150 @@ const ACCENT_RED: Color = Color::rgb(248, 113, 113);
 
 pub const BUILD_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
+pub const CMDLINE_PRESETS: [&str; 8] = [
+    "loglevel=7",
+    "earlycon",
+    "init=/bin/sh",
+    "single",
+    "nomodeset",
+    "clk_ignore_unused",
+    "pd_ignore_unused",
+    "efi=novamap",
+];
+
+pub fn payload_override_key(entry: &BootEntry, cfg: &BootConfig) -> String {
+    let method = entry.active_method(cfg).as_str();
+    let slot = if entry.active_supports_ab(cfg) {
+        cfg.android_slot.as_str()
+    } else {
+        "none"
+    };
+    let el = if entry.active_supports_el2(cfg) {
+        if cfg.linux_el2 {
+            "el2"
+        } else {
+            "el1"
+        }
+    } else {
+        "std"
+    };
+    format!("{}|{}|{}|{}", entry.id, method, slot, el)
+}
+
+#[derive(Clone, Debug)]
+pub struct CmdlineEditor {
+    pub key: String,
+    pub entry_title: String,
+    pub context_label: String,
+    pub original: String,
+    pub text: String,
+    pub cursor: usize,
+    pub shift: bool,
+}
+
+impl CmdlineEditor {
+    pub fn new(
+        key: String,
+        entry_title: String,
+        context_label: String,
+        original: String,
+        initial: String,
+    ) -> Self {
+        let cursor = initial.len();
+        Self {
+            key,
+            entry_title,
+            context_label,
+            original,
+            text: initial,
+            cursor,
+            shift: false,
+        }
+    }
+
+    pub fn insert_char(&mut self, ch: char) {
+        if !(' '..='~').contains(&ch) || self.text.len() >= 1024 {
+            return;
+        }
+        let pos = self.cursor.min(self.text.len());
+        self.text.insert(pos, ch);
+        self.cursor = pos + ch.len_utf8();
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 || self.text.is_empty() {
+            return;
+        }
+        let pos = self.cursor.min(self.text.len());
+        if let Some((prev, _)) = self.text[..pos].char_indices().next_back() {
+            self.text.remove(prev);
+            self.cursor = prev;
+        }
+    }
+
+    pub fn delete(&mut self) {
+        let pos = self.cursor.min(self.text.len());
+        if pos < self.text.len() {
+            self.text.remove(pos);
+        }
+    }
+
+    pub fn move_left(&mut self) {
+        let pos = self.cursor.min(self.text.len());
+        if let Some((prev, _)) = self.text[..pos].char_indices().next_back() {
+            self.cursor = prev;
+        }
+    }
+
+    pub fn move_right(&mut self) {
+        let pos = self.cursor.min(self.text.len());
+        if let Some(ch) = self.text[pos..].chars().next() {
+            self.cursor = pos + ch.len_utf8();
+        }
+    }
+
+    pub fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn move_end(&mut self) {
+        self.cursor = self.text.len();
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+    }
+
+    pub fn reset_original(&mut self) {
+        self.text = self.original.clone();
+        self.cursor = self.text.len();
+    }
+
+    pub fn has_token(&self, token: &str) -> bool {
+        self.text.split_whitespace().any(|w| w == token)
+    }
+
+    pub fn toggle_token(&mut self, token: &str) {
+        if self.has_token(token) {
+            let kept: Vec<&str> = self
+                .text
+                .split_whitespace()
+                .filter(|&w| w != token)
+                .collect();
+            self.text = kept.join(" ");
+        } else {
+            let trimmed = self.text.trim_end();
+            if trimmed.is_empty() {
+                self.text = String::from(token);
+            } else {
+                self.text = format!("{} {}", trimmed, token);
+            }
+        }
+        self.cursor = self.text.len();
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidebarSel {
     Entry(usize),
@@ -73,6 +217,19 @@ pub enum ClickAction {
     SetBootMethod(BootMethod),
     SetAndroidSlot(AndroidSlot),
     SetLinuxEl2(bool),
+    OpenCmdlineEditor,
+    ResetCmdline,
+    EditorKey(char),
+    EditorBackspace,
+    EditorLeft,
+    EditorRight,
+    EditorToggleShift,
+    EditorClear,
+    EditorReset,
+    EditorTogglePreset(usize),
+    EditorApply,
+    EditorApplyAndBoot,
+    EditorCancel,
     SetTimeout(u8),
     CycleDefault,
     SetGrouping(bool),
@@ -100,6 +257,8 @@ pub struct UiState {
     pub hit_boxes: Vec<(Rect, ClickAction)>,
     pub progress_bar_rect: Rect,
     pub timer_pill_rect: Rect,
+    pub cmdline_overrides: Vec<(String, String)>,
+    pub cmdline_editor: Option<CmdlineEditor>,
 }
 
 impl UiState {
@@ -146,7 +305,32 @@ impl UiState {
             hit_boxes: Vec::new(),
             progress_bar_rect: Rect::new(0, 108, 2560, 6),
             timer_pill_rect: Rect::new(2300, 30, 210, 48),
+            cmdline_overrides: Vec::new(),
+            cmdline_editor: None,
         }
+    }
+
+    pub fn get_cmdline_override(&self, key: &str) -> Option<&str> {
+        self.cmdline_overrides
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn set_cmdline_override(&mut self, key: String, val: String, original: &str) {
+        if val == original {
+            self.clear_cmdline_override(&key);
+            return;
+        }
+        if let Some((_, existing)) = self.cmdline_overrides.iter_mut().find(|(k, _)| k == &key) {
+            *existing = val;
+        } else {
+            self.cmdline_overrides.push((key, val));
+        }
+    }
+
+    pub fn clear_cmdline_override(&mut self, key: &str) {
+        self.cmdline_overrides.retain(|(k, _)| k != key);
     }
 
     pub fn cancel_countdown(&mut self) {
@@ -606,6 +790,10 @@ impl UiState {
                 self.render_settings_pane(canvas, px, py, pw, ph, entries, cfg);
             }
         }
+
+        if let Some(editor) = self.cmdline_editor.clone() {
+            self.render_cmdline_editor_modal(canvas, &editor);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -754,8 +942,17 @@ impl UiState {
             canvas.stroke_rounded_rect(px, cy, pw, row_h, 18, 1, BORDER_SUBTLE);
             canvas.draw_text(FontKind::Ui, px + 28, cy + 19, "Privilege Level  [E]", TEXT_PRIMARY);
 
-            let drv_lbl = if el2_drivers.is_ready() {
-                ("slbounce.efi Ready", ACCENT_GREEN)
+            let entry_has_slbounce = active_variant
+                .el2_drivers
+                .iter()
+                .chain(active_variant.drivers.iter())
+                .any(|d| d.to_ascii_lowercase().contains("slbounce"));
+            let drv_lbl = if el2_drivers.is_ready() || entry_has_slbounce {
+                if entry.has_paired_el2(cfg) {
+                    ("Paired EL1/EL2 Ready", ACCENT_GREEN)
+                } else {
+                    ("slbounce.efi Ready", ACCENT_GREEN)
+                }
             } else {
                 ("Put slbounce.efi in \\EFI\\gaokunBoot\\drivers\\", ACCENT_AMBER)
             };
@@ -814,16 +1011,18 @@ impl UiState {
             let ix = px + 32;
             let iw = pw - 64;
 
+            let active_src = entry.active_source_id(cfg);
+            let active_ver = entry.active_version(cfg);
             iy = Self::draw_kv(
                 canvas,
                 ix,
                 iy,
                 iw,
                 "Source",
-                &format!("{}  ({})", entry.volume_label, active_variant.source_id),
+                &format!("{}  ({})", entry.volume_label, active_src),
             );
-            if !active_variant.version.is_empty() {
-                iy = Self::draw_kv(canvas, ix, iy, iw, "Version", &active_variant.version);
+            if !active_ver.is_empty() {
+                iy = Self::draw_kv(canvas, ix, iy, iw, "Version", active_ver);
             }
 
             let options_str: &str;
@@ -855,29 +1054,119 @@ impl UiState {
                 }
             }
 
-            // Boot options well
+            // Boot options well (interactive: tap or press [C] to edit session cmdline)
             iy += 10;
             let well_bottom = cy + card_h - 24;
             if well_bottom > iy + 64 {
                 let wh = well_bottom - iy;
+                let ov_key = payload_override_key(entry, cfg);
+                let ov_val = self.get_cmdline_override(&ov_key).map(String::from);
+                let is_modified = ov_val.is_some();
+                let effective_opts = ov_val.unwrap_or_else(|| String::from(options_str));
+
                 canvas.fill_rounded_rect(ix, iy, iw, wh, 14, BG_CODE);
-                canvas.stroke_rounded_rect(ix, iy, iw, wh, 14, 1, BORDER_SUBTLE);
-                canvas.draw_text(FontKind::Mono, ix + 20, iy + 14, "BOOT OPTIONS / CMDLINE", TEXT_MUTED);
-                let max_lines = (wh.saturating_sub(58)) / (FontKind::Mono.line_height() + 4);
-                let disp = if options_str.is_empty() {
-                    "<none - default EFI handoff>"
+                canvas.stroke_rounded_rect(
+                    ix,
+                    iy,
+                    iw,
+                    wh,
+                    14,
+                    if is_modified { 2 } else { 1 },
+                    if is_modified { ACCENT_AMBER } else { BORDER_SUBTLE },
+                );
+                // Push broader well hitbox first so smaller header buttons win reverse-order hit_test
+                self.hit_boxes
+                    .push((Rect::new(ix, iy, iw, wh), ClickAction::OpenCmdlineEditor));
+
+                let hdr_x = ix + 20;
+                let hdr_y = iy + 14;
+                canvas.draw_text(FontKind::Mono, hdr_x, hdr_y, "BOOT OPTIONS / CMDLINE", TEXT_MUTED);
+                if is_modified {
+                    let lbl_w = canvas.measure_text(FontKind::Mono, "BOOT OPTIONS / CMDLINE");
+                    let _ = Self::draw_pill(
+                        canvas,
+                        hdr_x + lbl_w + 16,
+                        iy + 9,
+                        "MODIFIED",
+                        ACCENT_AMBER,
+                    );
+                }
+
+                // Compact Edit / Reset pill buttons in top-right corner of well
+                let edit_w = 136usize;
+                let btn_top = iy + 9;
+                let edit_rect = Rect::new(ix + iw - 16 - edit_w, btn_top, edit_w, 38);
+                canvas.fill_rounded_rect(edit_rect.x, edit_rect.y, edit_rect.w, edit_rect.h, 10, BG_CARD);
+                canvas.stroke_rounded_rect(
+                    edit_rect.x,
+                    edit_rect.y,
+                    edit_rect.w,
+                    edit_rect.h,
+                    10,
+                    1,
+                    ACCENT_CYAN,
+                );
+                let elbl = "Edit [C]";
+                let elw = canvas.measure_text(FontKind::Mono, elbl);
+                canvas.draw_text(
+                    FontKind::Mono,
+                    edit_rect.x + edit_rect.w.saturating_sub(elw) / 2,
+                    edit_rect.y + 5,
+                    elbl,
+                    ACCENT_CYAN,
+                );
+                self.hit_boxes
+                    .push((edit_rect, ClickAction::OpenCmdlineEditor));
+
+                if is_modified {
+                    let rst_w = 104usize;
+                    let rst_rect = Rect::new(edit_rect.x - 10 - rst_w, btn_top, rst_w, 38);
+                    canvas.fill_rounded_rect(
+                        rst_rect.x,
+                        rst_rect.y,
+                        rst_rect.w,
+                        rst_rect.h,
+                        10,
+                        BG_CARD,
+                    );
+                    canvas.stroke_rounded_rect(
+                        rst_rect.x,
+                        rst_rect.y,
+                        rst_rect.w,
+                        rst_rect.h,
+                        10,
+                        1,
+                        ACCENT_AMBER,
+                    );
+                    let rlbl = "Reset";
+                    let rlw = canvas.measure_text(FontKind::Mono, rlbl);
+                    canvas.draw_text(
+                        FontKind::Mono,
+                        rst_rect.x + rst_rect.w.saturating_sub(rlw) / 2,
+                        rst_rect.y + 5,
+                        rlbl,
+                        ACCENT_AMBER,
+                    );
+                    self.hit_boxes.push((rst_rect, ClickAction::ResetCmdline));
+                }
+
+                let max_lines = (wh.saturating_sub(62)) / (FontKind::Mono.line_height() + 4);
+                let disp = if effective_opts.is_empty() {
+                    "<none - tap or press [C] to add options>"
                 } else {
-                    options_str
+                    &effective_opts
                 };
                 canvas.draw_wrapped_text(
                     FontKind::Mono,
                     ix + 20,
-                    iy + 46,
+                    iy + 52,
                     iw - 40,
                     max_lines.max(1),
                     disp,
-                    if options_str.is_empty() {
+                    if effective_opts.is_empty() {
                         TEXT_MUTED
+                    } else if is_modified {
+                        ACCENT_AMBER
                     } else {
                         TEXT_SECONDARY
                     },
@@ -1148,6 +1437,325 @@ impl UiState {
         let hint = "Vol+/-: Move   Power/Enter: Apply   ESC: Back";
         let hw = canvas.measure_text(FontKind::Mono, hint);
         canvas.draw_text(FontKind::Mono, px + pw - hw, back_y + 28, hint, TEXT_MUTED);
+    }
+
+    fn render_cmdline_editor_modal(&mut self, canvas: &mut Canvas, editor: &CmdlineEditor) {
+        // Clear underlying hitboxes so taps only interact with modal controls
+        self.hit_boxes.clear();
+
+        let w = canvas.w;
+        let h = canvas.h;
+        canvas.clear(BG_MAIN);
+
+        let mw = w.saturating_sub(120).min(2240);
+        let mh = h.saturating_sub(80).min(1380);
+        let mx = (w.saturating_sub(mw)) / 2;
+        let my = (h.saturating_sub(mh)) / 2;
+
+        canvas.fill_rounded_rect(mx, my, mw, mh, 26, BG_PANEL);
+        canvas.stroke_rounded_rect(mx, my, mw, mh, 26, 3, ACCENT_CYAN);
+
+        let pad = 40usize;
+        let ix = mx + pad;
+        let iw = mw.saturating_sub(pad * 2);
+        let mut cy = my + 28;
+
+        // Modal Header
+        canvas.draw_text(
+            FontKind::Large,
+            ix,
+            cy,
+            "Edit Boot Options / Cmdline",
+            TEXT_PRIMARY,
+        );
+        let scope_note = "Session-only (reboot restores .conf)";
+        let sw = canvas.measure_text(FontKind::Mono, scope_note);
+        canvas.draw_text(
+            FontKind::Mono,
+            ix + iw.saturating_sub(sw),
+            cy + 18,
+            scope_note,
+            TEXT_MUTED,
+        );
+        cy += 68;
+
+        let sub = format!("{}   |   {}", editor.entry_title, editor.context_label);
+        canvas.draw_text_ellipsis(FontKind::Mono, ix, cy, iw, &sub, ACCENT_CYAN);
+        cy += 38;
+        canvas.fill_rect(ix, cy, iw, 2, BORDER_SUBTLE);
+        cy += 18;
+
+        // Editable Text Well with Mono grid wrapping & cursor indicator
+        let box_h = 204usize.min(mh / 5);
+        canvas.fill_rounded_rect(ix, cy, iw, box_h, 16, BG_CODE);
+        canvas.stroke_rounded_rect(ix, cy, iw, box_h, 16, 2, ACCENT_CYAN);
+
+        let cw = canvas.measure_text(FontKind::Mono, "M").max(1);
+        let inner_w = iw.saturating_sub(40);
+        let cols = (inner_w / cw).max(16);
+        let lh = FontKind::Mono.line_height() + 6;
+        let max_vis_lines = ((box_h.saturating_sub(28)) / lh).max(1);
+
+        // Compute character lines (with byte spans) and cursor (row, col)
+        let cursor_pos = editor.cursor.min(editor.text.len());
+        let mut lines: Vec<&str> = Vec::new();
+        let mut line_start = 0usize;
+        let mut col_cnt = 0usize;
+        let mut cursor_row = 0usize;
+        let mut cursor_col = 0usize;
+
+        for (bidx, ch) in editor.text.char_indices() {
+            if bidx == cursor_pos {
+                cursor_row = lines.len();
+                cursor_col = col_cnt;
+            }
+            if ch == '\n' {
+                lines.push(&editor.text[line_start..bidx]);
+                line_start = bidx + 1;
+                col_cnt = 0;
+                continue;
+            }
+            if col_cnt >= cols {
+                lines.push(&editor.text[line_start..bidx]);
+                line_start = bidx;
+                col_cnt = 0;
+                if bidx == cursor_pos {
+                    cursor_row = lines.len();
+                    cursor_col = 0;
+                }
+            }
+            col_cnt += 1;
+        }
+        if cursor_pos >= editor.text.len() {
+            cursor_row = lines.len();
+            cursor_col = col_cnt;
+        }
+        lines.push(&editor.text[line_start..]);
+
+        let first_line = cursor_row.saturating_sub(max_vis_lines.saturating_sub(1));
+        if editor.text.is_empty() {
+            canvas.draw_text(
+                FontKind::Mono,
+                ix + 20,
+                cy + 16,
+                "<empty - type on keyboard or tap keys below>",
+                TEXT_MUTED,
+            );
+        } else {
+            for (vis_idx, line) in lines
+                .iter()
+                .skip(first_line)
+                .take(max_vis_lines)
+                .enumerate()
+            {
+                canvas.draw_text(
+                    FontKind::Mono,
+                    ix + 20,
+                    cy + 16 + vis_idx * lh,
+                    line,
+                    TEXT_PRIMARY,
+                );
+            }
+        }
+        // Draw caret bar at exact cursor position
+        if cursor_row >= first_line && cursor_row < first_line + max_vis_lines {
+            let cur_x = ix + 20 + cursor_col * cw;
+            let cur_y = cy + 16 + (cursor_row - first_line) * lh;
+            canvas.fill_rect(cur_x, cur_y, 3, FontKind::Mono.line_height(), ACCENT_CYAN);
+        }
+        cy += box_h + 16;
+
+        // Quick Kernel Flag Toggle Chips
+        canvas.draw_text(FontKind::Mono, ix, cy, "QUICK FLAGS (TAP TO TOGGLE)", TEXT_MUTED);
+        cy += 30;
+        let chip_gap = 12usize;
+        let chip_h = 52usize;
+        let chip_w = (iw.saturating_sub(chip_gap * (CMDLINE_PRESETS.len() - 1))) / CMDLINE_PRESETS.len();
+        for (idx, preset) in CMDLINE_PRESETS.iter().enumerate() {
+            let r = Rect::new(ix + idx * (chip_w + chip_gap), cy, chip_w, chip_h);
+            let active = editor.has_token(preset);
+            canvas.fill_rounded_rect(
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                12,
+                if active { Color::rgb(18, 54, 44) } else { BG_CARD },
+            );
+            canvas.stroke_rounded_rect(
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                12,
+                if active { 2 } else { 1 },
+                if active { ACCENT_GREEN } else { BORDER_SUBTLE },
+            );
+            let pw_txt = canvas.measure_text(FontKind::Mono, preset).min(r.w.saturating_sub(12));
+            canvas.draw_text_ellipsis(
+                FontKind::Mono,
+                r.x + r.w.saturating_sub(pw_txt) / 2,
+                r.y + 12,
+                r.w.saturating_sub(12),
+                preset,
+                if active { ACCENT_GREEN } else { TEXT_SECONDARY },
+            );
+            self.hit_boxes.push((r, ClickAction::EditorTogglePreset(idx)));
+        }
+        cy += chip_h + 18;
+
+        // Compact Touch QWERTY + Punctuation Keyboard
+        let btn_h = 84usize;
+        let btn_y = my + mh - 28 - btn_h;
+        let kb_bottom = btn_y.saturating_sub(22);
+        let kb_gap = 10usize;
+        let row_h = ((kb_bottom.saturating_sub(cy + kb_gap * 4)) / 5).clamp(44, 76);
+
+        let rows_count = 5usize;
+        if cy + rows_count * row_h + (rows_count - 1) * kb_gap <= kb_bottom {
+            // Row 0: Digits & kernel cmdline symbols
+            let r0_keys: [char; 16] = if editor.shift {
+                ['!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '+', ',', ';', '~', '?', '"']
+            } else {
+                ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '_', '/', '.', ':']
+            };
+            let kw0 = (iw.saturating_sub(kb_gap * (r0_keys.len() - 1))) / r0_keys.len();
+            for (i, &ch) in r0_keys.iter().enumerate() {
+                let r = Rect::new(ix + i * (kw0 + kb_gap), cy, kw0, row_h);
+                let s = format!("{}", ch);
+                Self::draw_key_cap(canvas, r, &s, false, ACCENT_CYAN);
+                self.hit_boxes.push((r, ClickAction::EditorKey(ch)));
+            }
+            cy += row_h + kb_gap;
+
+            // Row 1: q w e r t y u i o p
+            let r1_keys = ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p'];
+            let kw1 = (iw.saturating_sub(kb_gap * (r1_keys.len() - 1))) / r1_keys.len();
+            for (i, &base) in r1_keys.iter().enumerate() {
+                let ch = if editor.shift { base.to_ascii_uppercase() } else { base };
+                let r = Rect::new(ix + i * (kw1 + kb_gap), cy, kw1, row_h);
+                let s = format!("{}", ch);
+                Self::draw_key_cap(canvas, r, &s, false, ACCENT_CYAN);
+                self.hit_boxes.push((r, ClickAction::EditorKey(ch)));
+            }
+            cy += row_h + kb_gap;
+
+            // Row 2: a s d f g h j k l + Bksp (2 units)
+            let r2_keys = ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l'];
+            let unit2 = (iw.saturating_sub(kb_gap * 10)) / 11;
+            for (i, &base) in r2_keys.iter().enumerate() {
+                let ch = if editor.shift { base.to_ascii_uppercase() } else { base };
+                let r = Rect::new(ix + i * (unit2 + kb_gap), cy, unit2, row_h);
+                let s = format!("{}", ch);
+                Self::draw_key_cap(canvas, r, &s, false, ACCENT_CYAN);
+                self.hit_boxes.push((r, ClickAction::EditorKey(ch)));
+            }
+            let bk_x = ix + r2_keys.len() * (unit2 + kb_gap);
+            let bk_w = (ix + iw).saturating_sub(bk_x);
+            let bk_r = Rect::new(bk_x, cy, bk_w, row_h);
+            Self::draw_key_cap(canvas, bk_r, "Bksp", false, ACCENT_AMBER);
+            self.hit_boxes.push((bk_r, ClickAction::EditorBackspace));
+            cy += row_h + kb_gap;
+
+            // Row 3: Shift + z x c v b n m + < + >
+            let r3_keys = ['z', 'x', 'c', 'v', 'b', 'n', 'm'];
+            let unit3 = (iw.saturating_sub(kb_gap * 9)) / 11;
+            let shift_w = unit3 + unit3 / 2;
+            let shift_r = Rect::new(ix, cy, shift_w, row_h);
+            Self::draw_key_cap(canvas, shift_r, "Shift", editor.shift, ACCENT_CYAN);
+            self.hit_boxes.push((shift_r, ClickAction::EditorToggleShift));
+
+            let mut kx = shift_r.x + shift_r.w + kb_gap;
+            for &base in &r3_keys {
+                let ch = if editor.shift { base.to_ascii_uppercase() } else { base };
+                let r = Rect::new(kx, cy, unit3, row_h);
+                let s = format!("{}", ch);
+                Self::draw_key_cap(canvas, r, &s, false, ACCENT_CYAN);
+                self.hit_boxes.push((r, ClickAction::EditorKey(ch)));
+                kx += unit3 + kb_gap;
+            }
+            let rem_w = (ix + iw).saturating_sub(kx + kb_gap);
+            let nav_w = rem_w / 2;
+            let left_r = Rect::new(kx, cy, nav_w, row_h);
+            let right_r = Rect::new(left_r.x + left_r.w + kb_gap, cy, (ix + iw).saturating_sub(left_r.x + left_r.w + kb_gap), row_h);
+            Self::draw_key_cap(canvas, left_r, "<", false, TEXT_SECONDARY);
+            Self::draw_key_cap(canvas, right_r, ">", false, TEXT_SECONDARY);
+            self.hit_boxes.push((left_r, ClickAction::EditorLeft));
+            self.hit_boxes.push((right_r, ClickAction::EditorRight));
+            cy += row_h + kb_gap;
+
+            // Row 4: Clear + Space + Reset
+            let side_w = (iw / 5).max(160);
+            let clr_r = Rect::new(ix, cy, side_w, row_h);
+            let rst_r = Rect::new(ix + iw - side_w, cy, side_w, row_h);
+            let spc_x = clr_r.x + clr_r.w + kb_gap;
+            let spc_r = Rect::new(spc_x, cy, rst_r.x.saturating_sub(spc_x + kb_gap), row_h);
+            Self::draw_key_cap(canvas, clr_r, "Clear", false, ACCENT_RED);
+            Self::draw_key_cap(canvas, spc_r, "Space", false, ACCENT_CYAN);
+            Self::draw_key_cap(canvas, rst_r, "Reset", false, ACCENT_AMBER);
+            self.hit_boxes.push((clr_r, ClickAction::EditorClear));
+            self.hit_boxes.push((spc_r, ClickAction::EditorKey(' ')));
+            self.hit_boxes.push((rst_r, ClickAction::EditorReset));
+        }
+
+        // Modal Footer Actions
+        let act_gap = 18usize;
+        let apply_boot_w = iw * 28 / 100;
+        let apply_w = iw * 28 / 100;
+        let rst_btn_w = iw * 20 / 100;
+        let cancel_w = iw.saturating_sub(apply_boot_w + apply_w + rst_btn_w + act_gap * 3);
+
+        let r_apply = Rect::new(ix, btn_y, apply_w, btn_h);
+        let r_boot = Rect::new(r_apply.x + r_apply.w + act_gap, btn_y, apply_boot_w, btn_h);
+        let r_rst = Rect::new(r_boot.x + r_boot.w + act_gap, btn_y, rst_btn_w, btn_h);
+        let r_cancel = Rect::new(r_rst.x + r_rst.w + act_gap, btn_y, cancel_w, btn_h);
+
+        Self::draw_modal_btn(canvas, r_apply, "Apply  [Enter]", ACCENT_CYAN, true);
+        Self::draw_modal_btn(canvas, r_boot, "Apply & Boot", ACCENT_GREEN, true);
+        Self::draw_modal_btn(canvas, r_rst, "Reset Default", ACCENT_AMBER, false);
+        Self::draw_modal_btn(canvas, r_cancel, "Cancel  [Esc]", TEXT_SECONDARY, false);
+
+        self.hit_boxes.push((r_apply, ClickAction::EditorApply));
+        self.hit_boxes.push((r_boot, ClickAction::EditorApplyAndBoot));
+        self.hit_boxes.push((r_rst, ClickAction::EditorReset));
+        self.hit_boxes.push((r_cancel, ClickAction::EditorCancel));
+    }
+
+    fn draw_key_cap(canvas: &mut Canvas, rect: Rect, label: &str, active: bool, accent: Color) {
+        if active {
+            canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 12, accent);
+        } else {
+            canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 12, BG_CARD);
+            canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, 12, 1, BORDER_SUBTLE);
+        }
+        let tw = canvas.measure_text(FontKind::Ui, label);
+        let y_off = rect.h.saturating_sub(FontKind::Ui.line_height()) / 2;
+        canvas.draw_text(
+            FontKind::Ui,
+            rect.x + rect.w.saturating_sub(tw) / 2,
+            rect.y + y_off,
+            label,
+            if active { BG_MAIN } else { TEXT_PRIMARY },
+        );
+    }
+
+    fn draw_modal_btn(canvas: &mut Canvas, rect: Rect, label: &str, accent: Color, filled: bool) {
+        if filled {
+            canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 18, accent);
+        } else {
+            canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 18, BG_CARD);
+            canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, 18, 2, accent);
+        }
+        let tw = canvas.measure_text(FontKind::Ui, label).min(rect.w.saturating_sub(24));
+        let y_off = rect.h.saturating_sub(FontKind::Ui.line_height()) / 2;
+        canvas.draw_text_ellipsis(
+            FontKind::Ui,
+            rect.x + rect.w.saturating_sub(tw) / 2,
+            rect.y + y_off,
+            rect.w.saturating_sub(24),
+            label,
+            if filled { BG_MAIN } else { TEXT_PRIMARY },
+        );
     }
 
     pub fn render_launching(&self, canvas: &mut Canvas, title: &str, detail: &str) {

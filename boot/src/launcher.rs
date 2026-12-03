@@ -354,20 +354,29 @@ pub fn launch_entry(
     entry: &BootEntry,
     cfg: &BootConfig,
     el2_drivers: &El2Drivers,
+    options_override: Option<&str>,
 ) -> Result<(), String> {
-    let variant = entry.active_variant(cfg);
+    let active_drivers = entry.active_drivers(cfg);
 
-    // 1. Optional per-entry UEFI drivers
-    for drv_path in &variant.drivers {
+    // 1. Optional per-entry UEFI drivers (track if EL2 drivers already came from BLS `driver` lines)
+    let mut loaded_slbounce = false;
+    let mut loaded_qebspil = false;
+    for drv_path in active_drivers {
+        let low = drv_path.to_ascii_lowercase();
+        if low.contains("slbounce") {
+            loaded_slbounce = true;
+        } else if low.contains("qebspil") {
+            loaded_qebspil = true;
+        }
         load_and_start_efi(entry.fs_handle, drv_path, "")?;
     }
 
-    // 2. Resolve active payload (respecting Boot Method + Android Slot A/B selection)
+    // 2. Resolve active payload (respecting Boot Method, Linux EL1/EL2 pair, + Android Slot A/B)
     let payload = entry.active_payload(cfg);
 
     // 3. Optional EL2 boot drivers (qebspil + slbounce) for Linux / EFI-stub kernels
     let use_el2 = entry.active_supports_el2(cfg) && cfg.linux_el2;
-    if use_el2 {
+    if use_el2 && !loaded_slbounce {
         let Some(drv_fs) = el2_drivers.fs_handle else {
             return Err(String::from(
                 "EL2 enabled, but slbounce.efi not found in \\EFI\\gaokunBoot\\drivers\\",
@@ -379,15 +388,20 @@ pub fn launch_entry(
             ));
         };
         // Pre-load DSP co-processor loader if present, then hook ExitBootServices via slbounce
-        if let Some(ref qebspil_path) = el2_drivers.qebspil {
-            load_and_start_efi(drv_fs, qebspil_path, "")?;
+        if !loaded_qebspil {
+            if let Some(ref qebspil_path) = el2_drivers.qebspil {
+                load_and_start_efi(drv_fs, qebspil_path, "")?;
+            }
         }
         load_and_start_efi(drv_fs, slbounce_path, "")?;
     }
 
     // 4. Boot primary payload
     match payload {
-        BootPayload::Efi { path, options } => load_and_start_efi(entry.fs_handle, path, options),
+        BootPayload::Efi { path, options } => {
+            let effective_opts = options_override.unwrap_or(options.as_str());
+            load_and_start_efi(entry.fs_handle, path, effective_opts)
+        }
         BootPayload::Linux {
             kernel,
             initrd,
@@ -395,6 +409,7 @@ pub fn launch_entry(
             el2_devicetree,
             options,
         } => {
+            let effective_opts = options_override.unwrap_or(options.as_str());
             let chosen_dtb = if use_el2 && el2_devicetree.is_some() {
                 el2_devicetree.as_deref()
             } else {
@@ -424,7 +439,7 @@ pub fn launch_entry(
                 None
             };
 
-            let res = load_and_start_efi(entry.fs_handle, kernel, options);
+            let res = load_and_start_efi(entry.fs_handle, kernel, effective_opts);
 
             if let Some(i) = installed_initrd {
                 i.uninstall();

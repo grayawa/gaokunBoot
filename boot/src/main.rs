@@ -20,10 +20,13 @@ use uefi::prelude::*;
 use uefi::system;
 
 use config::BootConfig;
-use discover::{discover_entries, BootEntry, El2Drivers, OsKind};
+use discover::{discover_entries, BootEntry, BootPayload, El2Drivers, OsKind};
 use gfx::Canvas;
 use input::{InputEvent, InputManager};
-use ui::{ClickAction, FocusPane, SettingFocus, SidebarSel, UiState};
+use ui::{
+    payload_override_key, ClickAction, CmdlineEditor, FocusPane, SettingFocus, SidebarSel, UiState,
+    CMDLINE_PRESETS,
+};
 
 fn resolve_initial_entry(entries: &[BootEntry], cfg: &BootConfig) -> usize {
     if entries.is_empty() {
@@ -75,12 +78,18 @@ fn try_boot_entry(
         let _ = cfg.save();
     }
 
+    let ov_key = payload_override_key(entry, cfg);
+    let opts_override = ui.get_cmdline_override(&ov_key).map(String::from);
+
     let mut detail = format!("{}  |  {}", entry.mode_label(cfg), entry.volume_label);
     if entry.active_supports_ab(cfg) {
         detail = format!("{}  |  {}", detail, cfg.android_slot.label());
     }
     if entry.active_supports_el2(cfg) && cfg.linux_el2 {
         detail = format!("{}  |  EL2 (slbounce)", detail);
+    }
+    if opts_override.is_some() {
+        detail = format!("{}  |  Custom Cmdline", detail);
     }
 
     ui.render_launching(canvas, &entry.title, &detail);
@@ -89,7 +98,7 @@ fn try_boot_entry(
         let _ = stdout.enable_cursor(false);
     });
 
-    match launcher::launch_entry(entry, cfg, el2_drivers) {
+    match launcher::launch_entry(entry, cfg, el2_drivers, opts_override.as_deref()) {
         Ok(()) => {
             ui.toast = Some((format!("Returned cleanly from {}", entry.title), false));
         }
@@ -97,6 +106,40 @@ fn try_boot_entry(
             ui.toast = Some((format!("Boot failed: {}", err), true));
         }
     }
+}
+
+fn open_cmdline_editor(ui: &mut UiState, entries: &[BootEntry], cfg: &BootConfig) {
+    let SidebarSel::Entry(idx) = ui.sidebar_sel else {
+        return;
+    };
+    if idx >= entries.len() {
+        return;
+    }
+    let entry = &entries[idx];
+    let original = match entry.active_payload(cfg) {
+        BootPayload::Efi { options, .. } | BootPayload::Linux { options, .. } => options.clone(),
+    };
+    let key = payload_override_key(entry, cfg);
+    let initial = ui
+        .get_cmdline_override(&key)
+        .map(String::from)
+        .unwrap_or_else(|| original.clone());
+
+    let mut ctx = String::from(entry.mode_label(cfg));
+    if entry.active_supports_ab(cfg) {
+        ctx = format!("{} | {}", ctx, cfg.android_slot.label());
+    }
+    if entry.active_supports_el2(cfg) {
+        ctx = format!("{} | {}", ctx, if cfg.linux_el2 { "EL2 (KVM)" } else { "EL1 (QHEE)" });
+    }
+
+    ui.cmdline_editor = Some(CmdlineEditor::new(
+        key,
+        entry.title.clone(),
+        ctx,
+        original,
+        initial,
+    ));
 }
 
 fn save_cfg_with_toast(cfg: &BootConfig, label: &str, ui: &mut UiState) {
@@ -168,10 +211,11 @@ fn main() -> Status {
     let tick_ms: u64 = 5;
     let mut now_ms: u64 = 0;
     let mut bar_accum_ms: u64 = 0;
-    let mut last_card_select_ms: u64 = 0;
+    let mut prev_cursor_visible = false;
+    let mut last_card_click: Option<(usize, u64)> = None;
 
     loop {
-        let events = input.poll(cfg.ptr_speed_num(), now_ms);
+        let events = input.poll(cfg.ptr_speed_num(), now_ms, ui.cmdline_editor.is_some());
         let mut needs_redraw = false;
         let mut cursor_moved = false;
 
@@ -189,16 +233,168 @@ fn main() -> Status {
                 }
             }
 
+            if ui.cmdline_editor.is_some() {
+                match ev {
+                    InputEvent::TextChar(ch) => {
+                        if let Some(ref mut ed) = ui.cmdline_editor {
+                            ed.insert_char(ch);
+                        }
+                        needs_redraw = true;
+                    }
+                    InputEvent::TextBackspace => {
+                        if let Some(ref mut ed) = ui.cmdline_editor {
+                            ed.backspace();
+                        }
+                        needs_redraw = true;
+                    }
+                    InputEvent::TextDelete => {
+                        if let Some(ref mut ed) = ui.cmdline_editor {
+                            ed.delete();
+                        }
+                        needs_redraw = true;
+                    }
+                    InputEvent::TextCursorLeft => {
+                        if let Some(ref mut ed) = ui.cmdline_editor {
+                            ed.move_left();
+                        }
+                        needs_redraw = true;
+                    }
+                    InputEvent::TextCursorRight => {
+                        if let Some(ref mut ed) = ui.cmdline_editor {
+                            ed.move_right();
+                        }
+                        needs_redraw = true;
+                    }
+                    InputEvent::TextHome => {
+                        if let Some(ref mut ed) = ui.cmdline_editor {
+                            ed.move_home();
+                        }
+                        needs_redraw = true;
+                    }
+                    InputEvent::TextEnd => {
+                        if let Some(ref mut ed) = ui.cmdline_editor {
+                            ed.move_end();
+                        }
+                        needs_redraw = true;
+                    }
+                    InputEvent::Confirm => {
+                        if let Some(ed) = ui.cmdline_editor.take() {
+                            ui.set_cmdline_override(ed.key, ed.text, &ed.original);
+                            ui.toast = Some((String::from("Updated boot options (session-only)"), false));
+                            needs_redraw = true;
+                        }
+                    }
+                    InputEvent::Cancel => {
+                        ui.cmdline_editor = None;
+                        needs_redraw = true;
+                    }
+                    InputEvent::PointerClick { x, y } => {
+                        if let Some(action) = ui.hit_test(x, y) {
+                            match action {
+                                ClickAction::EditorKey(ch) => {
+                                    if let Some(ref mut ed) = ui.cmdline_editor {
+                                        ed.insert_char(ch);
+                                    }
+                                    needs_redraw = true;
+                                }
+                                ClickAction::EditorBackspace => {
+                                    if let Some(ref mut ed) = ui.cmdline_editor {
+                                        ed.backspace();
+                                    }
+                                    needs_redraw = true;
+                                }
+                                ClickAction::EditorLeft => {
+                                    if let Some(ref mut ed) = ui.cmdline_editor {
+                                        ed.move_left();
+                                    }
+                                    needs_redraw = true;
+                                }
+                                ClickAction::EditorRight => {
+                                    if let Some(ref mut ed) = ui.cmdline_editor {
+                                        ed.move_right();
+                                    }
+                                    needs_redraw = true;
+                                }
+                                ClickAction::EditorToggleShift => {
+                                    if let Some(ref mut ed) = ui.cmdline_editor {
+                                        ed.shift = !ed.shift;
+                                    }
+                                    needs_redraw = true;
+                                }
+                                ClickAction::EditorClear => {
+                                    if let Some(ref mut ed) = ui.cmdline_editor {
+                                        ed.clear();
+                                    }
+                                    needs_redraw = true;
+                                }
+                                ClickAction::EditorReset => {
+                                    if let Some(ref mut ed) = ui.cmdline_editor {
+                                        ed.reset_original();
+                                    }
+                                    needs_redraw = true;
+                                }
+                                ClickAction::EditorTogglePreset(pidx) => {
+                                    if let (Some(ref mut ed), Some(preset)) =
+                                        (&mut ui.cmdline_editor, CMDLINE_PRESETS.get(pidx))
+                                    {
+                                        ed.toggle_token(preset);
+                                    }
+                                    needs_redraw = true;
+                                }
+                                ClickAction::EditorApply => {
+                                    if let Some(ed) = ui.cmdline_editor.take() {
+                                        ui.set_cmdline_override(ed.key, ed.text, &ed.original);
+                                        ui.toast = Some((
+                                            String::from("Updated boot options (session-only)"),
+                                            false,
+                                        ));
+                                    }
+                                    needs_redraw = true;
+                                }
+                                ClickAction::EditorApplyAndBoot => {
+                                    if let Some(ed) = ui.cmdline_editor.take() {
+                                        ui.set_cmdline_override(ed.key, ed.text, &ed.original);
+                                        if let SidebarSel::Entry(idx) = ui.sidebar_sel {
+                                            if idx < entries.len() {
+                                                try_boot_entry(
+                                                    &entries[idx],
+                                                    &mut cfg,
+                                                    &el2_drivers,
+                                                    &mut ui,
+                                                    &mut canvas,
+                                                );
+                                                input.drain_stale(now_ms);
+                                            }
+                                        }
+                                    }
+                                    needs_redraw = true;
+                                }
+                                ClickAction::EditorCancel => {
+                                    ui.cmdline_editor = None;
+                                    needs_redraw = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
             match ev {
                 InputEvent::MoveUp => {
+                    last_card_click = None;
                     ui.move_up();
                     needs_redraw = true;
                 }
                 InputEvent::MoveDown => {
+                    last_card_click = None;
                     ui.move_down();
                     needs_redraw = true;
                 }
                 InputEvent::MoveLeft => {
+                    last_card_click = None;
                     if ui.focus == FocusPane::SettingsPane {
                         ui.focus = FocusPane::Sidebar;
                         if !entries.is_empty() {
@@ -209,12 +405,14 @@ fn main() -> Status {
                     }
                 }
                 InputEvent::MoveRight => {
+                    last_card_click = None;
                     if ui.sidebar_sel == SidebarSel::Settings {
                         ui.focus = FocusPane::SettingsPane;
                         needs_redraw = true;
                     }
                 }
                 InputEvent::Cancel => {
+                    last_card_click = None;
                     if ui.focus == FocusPane::SettingsPane {
                         ui.focus = FocusPane::Sidebar;
                         if !entries.is_empty() {
@@ -228,12 +426,14 @@ fn main() -> Status {
                     needs_redraw = true;
                 }
                 InputEvent::CycleTimeout => {
+                    last_card_click = None;
                     cfg.cycle_timeout();
                     let lbl = format!("timeout = {}", cfg.timeout_label());
                     save_cfg_with_toast(&cfg, &lbl, &mut ui);
                     needs_redraw = true;
                 }
                 InputEvent::ToggleBootMethod => {
+                    last_card_click = None;
                     if let SidebarSel::Entry(idx) = ui.sidebar_sel {
                         if idx < entries.len() && entries[idx].has_both_methods() {
                             let kind = entries[idx].kind;
@@ -252,12 +452,14 @@ fn main() -> Status {
                     }
                 }
                 InputEvent::ToggleAndroidSlot => {
+                    last_card_click = None;
                     cfg.android_slot = cfg.android_slot.toggle();
                     let lbl = format!("Android {}", cfg.android_slot.label());
                     save_cfg_with_toast(&cfg, &lbl, &mut ui);
                     needs_redraw = true;
                 }
                 InputEvent::ToggleLinuxEl2 => {
+                    last_card_click = None;
                     cfg.linux_el2 = !cfg.linux_el2;
                     let lbl = if cfg.linux_el2 {
                         "Kernel mode = EL2 (KVM)"
@@ -267,13 +469,22 @@ fn main() -> Status {
                     save_cfg_with_toast(&cfg, lbl, &mut ui);
                     needs_redraw = true;
                 }
+                InputEvent::EditCmdline => {
+                    last_card_click = None;
+                    if ui.focus == FocusPane::Sidebar {
+                        open_cmdline_editor(&mut ui, entries, &cfg);
+                        needs_redraw = ui.cmdline_editor.is_some();
+                    }
+                }
                 InputEvent::CyclePtrSpeed => {
+                    last_card_click = None;
                     cfg.cycle_ptr_speed();
                     let lbl = format!("pointer speed = {}", cfg.ptr_speed_label());
                     save_cfg_with_toast(&cfg, &lbl, &mut ui);
                     needs_redraw = true;
                 }
                 InputEvent::SetDefault => {
+                    last_card_click = None;
                     if let SidebarSel::Entry(idx) = ui.sidebar_sel {
                         if idx < entries.len() {
                             cfg.default_id = entries[idx].id.clone();
@@ -299,107 +510,126 @@ fn main() -> Status {
                     launcher::shutdown();
                 }
                 InputEvent::QuickIndex(idx) => {
+                    last_card_click = None;
                     if idx < entries.len() {
                         ui.sidebar_sel = SidebarSel::Entry(idx);
                         ui.last_entry_idx = idx;
                         ui.focus = FocusPane::Sidebar;
                         try_boot_entry(&entries[idx], &mut cfg, &el2_drivers, &mut ui, &mut canvas);
+                        input.drain_stale(now_ms);
                         needs_redraw = true;
                     }
                 }
-                InputEvent::Confirm => match ui.focus {
-                    FocusPane::Sidebar => match ui.sidebar_sel {
-                        SidebarSel::Entry(idx) if idx < entries.len() => {
-                            try_boot_entry(
-                                &entries[idx],
-                                &mut cfg,
-                                &el2_drivers,
-                                &mut ui,
-                                &mut canvas,
-                            );
-                            needs_redraw = true;
-                        }
-                        SidebarSel::Settings => {
-                            ui.focus = FocusPane::SettingsPane;
-                            ui.setting_idx = 0;
-                            needs_redraw = true;
-                        }
-                        _ => {}
-                    },
-                    FocusPane::SettingsPane => match ui.current_setting() {
-                        SettingFocus::Timeout => {
-                            cfg.cycle_timeout();
-                            let lbl = format!("timeout = {}", cfg.timeout_label());
-                            save_cfg_with_toast(&cfg, &lbl, &mut ui);
-                            needs_redraw = true;
-                        }
-                        SettingFocus::DefaultEntry => {
-                            cycle_default_entry(entries, &mut cfg);
-                            save_cfg_with_toast(&cfg, "default boot entry", &mut ui);
-                            needs_redraw = true;
-                        }
-                        SettingFocus::EntryGrouping => {
-                            cfg.group_entries = !cfg.group_entries;
-                            ui.entry_count = active_entries(cfg.group_entries).len();
-                            ui.scroll_top = 0;
-                            let lbl = if cfg.group_entries {
-                                "menu = Grouped (Clean)"
-                            } else {
-                                "menu = Raw (All Entries)"
-                            };
-                            save_cfg_with_toast(&cfg, lbl, &mut ui);
-                            needs_redraw = true;
-                        }
-                        SettingFocus::PtrSpeed => {
-                            cfg.cycle_ptr_speed();
-                            let lbl = format!("pointer speed = {}", cfg.ptr_speed_label());
-                            save_cfg_with_toast(&cfg, &lbl, &mut ui);
-                            needs_redraw = true;
-                        }
-                        SettingFocus::BiosSetup => {
-                            ui.render_launching(
-                                &mut canvas,
-                                "UEFI Firmware Setup",
-                                "Setting OsIndications...",
-                            );
-                            if let Err(e) = launcher::reboot_to_firmware_setup() {
-                                ui.toast = Some((e, true));
+                InputEvent::Confirm => {
+                    last_card_click = None;
+                    match ui.focus {
+                        FocusPane::Sidebar => match ui.sidebar_sel {
+                            SidebarSel::Entry(idx) if idx < entries.len() => {
+                                try_boot_entry(
+                                    &entries[idx],
+                                    &mut cfg,
+                                    &el2_drivers,
+                                    &mut ui,
+                                    &mut canvas,
+                                );
+                                input.drain_stale(now_ms);
                                 needs_redraw = true;
                             }
-                        }
-                        SettingFocus::Reboot => {
-                            ui.render_launching(&mut canvas, "Reboot", "Performing UEFI cold reset...");
-                            launcher::reboot();
-                        }
-                        SettingFocus::Shutdown => {
-                            ui.render_launching(&mut canvas, "Shut Down", "Powering off...");
-                            launcher::shutdown();
-                        }
-                        SettingFocus::BackToMenu => {
-                            ui.focus = FocusPane::Sidebar;
-                            let cur_entries = active_entries(cfg.group_entries);
-                            if !cur_entries.is_empty() {
-                                ui.sidebar_sel =
-                                    SidebarSel::Entry(ui.last_entry_idx.min(cur_entries.len() - 1));
+                            SidebarSel::Settings => {
+                                ui.focus = FocusPane::SettingsPane;
+                                ui.setting_idx = 0;
+                                needs_redraw = true;
                             }
-                            needs_redraw = true;
-                        }
-                    },
-                },
+                            _ => {}
+                        },
+                        FocusPane::SettingsPane => match ui.current_setting() {
+                            SettingFocus::Timeout => {
+                                cfg.cycle_timeout();
+                                let lbl = format!("timeout = {}", cfg.timeout_label());
+                                save_cfg_with_toast(&cfg, &lbl, &mut ui);
+                                needs_redraw = true;
+                            }
+                            SettingFocus::DefaultEntry => {
+                                cycle_default_entry(entries, &mut cfg);
+                                save_cfg_with_toast(&cfg, "default boot entry", &mut ui);
+                                needs_redraw = true;
+                            }
+                            SettingFocus::EntryGrouping => {
+                                cfg.group_entries = !cfg.group_entries;
+                                ui.entry_count = active_entries(cfg.group_entries).len();
+                                ui.scroll_top = 0;
+                                let lbl = if cfg.group_entries {
+                                    "menu = Grouped (Clean)"
+                                } else {
+                                    "menu = Raw (All Entries)"
+                                };
+                                save_cfg_with_toast(&cfg, lbl, &mut ui);
+                                needs_redraw = true;
+                            }
+                            SettingFocus::PtrSpeed => {
+                                cfg.cycle_ptr_speed();
+                                let lbl = format!("pointer speed = {}", cfg.ptr_speed_label());
+                                save_cfg_with_toast(&cfg, &lbl, &mut ui);
+                                needs_redraw = true;
+                            }
+                            SettingFocus::BiosSetup => {
+                                ui.render_launching(
+                                    &mut canvas,
+                                    "UEFI Firmware Setup",
+                                    "Setting OsIndications...",
+                                );
+                                if let Err(e) = launcher::reboot_to_firmware_setup() {
+                                    ui.toast = Some((e, true));
+                                    needs_redraw = true;
+                                }
+                            }
+                            SettingFocus::Reboot => {
+                                ui.render_launching(
+                                    &mut canvas,
+                                    "Reboot",
+                                    "Performing UEFI cold reset...",
+                                );
+                                launcher::reboot();
+                            }
+                            SettingFocus::Shutdown => {
+                                ui.render_launching(&mut canvas, "Shut Down", "Powering off...");
+                                launcher::shutdown();
+                            }
+                            SettingFocus::BackToMenu => {
+                                ui.focus = FocusPane::Sidebar;
+                                let cur_entries = active_entries(cfg.group_entries);
+                                if !cur_entries.is_empty() {
+                                    ui.sidebar_sel = SidebarSel::Entry(
+                                        ui.last_entry_idx.min(cur_entries.len() - 1),
+                                    );
+                                }
+                                needs_redraw = true;
+                            }
+                        },
+                    }
+                }
                 InputEvent::PointerMove => {}
-                InputEvent::PointerClick { x, y, from_touch } => {
+                InputEvent::PointerClick { x, y } => {
                     if let Some(action) = ui.hit_test(x, y) {
+                        if !matches!(action, ClickAction::SelectEntry(_)) {
+                            last_card_click = None;
+                        }
                         match action {
                             ClickAction::SelectEntry(idx) => {
                                 let already_sel = ui.sidebar_sel == SidebarSel::Entry(idx);
                                 ui.focus = FocusPane::Sidebar;
                                 ui.sidebar_sel = SidebarSel::Entry(idx);
                                 ui.last_entry_idx = idx;
-                                if already_sel
-                                    && (!from_touch
-                                        || now_ms.saturating_sub(last_card_select_ms) >= 400)
-                                    && idx < entries.len()
-                                {
+                                let is_double_click = already_sel
+                                    && matches!(
+                                        last_card_click,
+                                        Some((prev_idx, prev_ms))
+                                            if prev_idx == idx
+                                                && (250..=800)
+                                                    .contains(&now_ms.saturating_sub(prev_ms))
+                                    );
+                                if is_double_click && idx < entries.len() {
+                                    last_card_click = None;
                                     try_boot_entry(
                                         &entries[idx],
                                         &mut cfg,
@@ -407,8 +637,9 @@ fn main() -> Status {
                                         &mut ui,
                                         &mut canvas,
                                     );
+                                    input.drain_stale(now_ms);
                                 } else {
-                                    last_card_select_ms = now_ms;
+                                    last_card_click = Some((idx, now_ms));
                                 }
                                 needs_redraw = true;
                             }
@@ -437,6 +668,7 @@ fn main() -> Status {
                                             &mut ui,
                                             &mut canvas,
                                         );
+                                        input.drain_stale(now_ms);
                                         needs_redraw = true;
                                     }
                                 }
@@ -483,6 +715,23 @@ fn main() -> Status {
                                 };
                                 save_cfg_with_toast(&cfg, lbl, &mut ui);
                                 needs_redraw = true;
+                            }
+                            ClickAction::OpenCmdlineEditor => {
+                                open_cmdline_editor(&mut ui, entries, &cfg);
+                                needs_redraw = ui.cmdline_editor.is_some();
+                            }
+                            ClickAction::ResetCmdline => {
+                                if let SidebarSel::Entry(idx) = ui.sidebar_sel {
+                                    if idx < entries.len() {
+                                        let ov_key = payload_override_key(&entries[idx], &cfg);
+                                        ui.clear_cmdline_override(&ov_key);
+                                        ui.toast = Some((
+                                            String::from("Restored default boot options"),
+                                            false,
+                                        ));
+                                        needs_redraw = true;
+                                    }
+                                }
                             }
                             ClickAction::SetTimeout(secs) => {
                                 cfg.timeout_secs = secs;
@@ -536,9 +785,13 @@ fn main() -> Status {
                                 ui.render_launching(&mut canvas, "Shut Down", "Powering off...");
                                 launcher::shutdown();
                             }
+                            _ => {}
                         }
+                    } else {
+                        last_card_click = None;
                     }
                 }
+                _ => {}
             }
         }
 
@@ -551,6 +804,7 @@ fn main() -> Status {
                 if let SidebarSel::Entry(idx) = ui.sidebar_sel {
                     if idx < entries.len() {
                         try_boot_entry(&entries[idx], &mut cfg, &el2_drivers, &mut ui, &mut canvas);
+                        input.drain_stale(now_ms);
                         needs_redraw = true;
                     }
                 }
@@ -576,9 +830,12 @@ fn main() -> Status {
             if input.cursor_visible {
                 canvas.update_cursor(Some((input.cursor_x, input.cursor_y)));
             }
-        } else if cursor_moved && input.cursor_visible {
+        } else if input.cursor_visible && (cursor_moved || !prev_cursor_visible) {
             canvas.update_cursor(Some((input.cursor_x, input.cursor_y)));
+        } else if !input.cursor_visible && prev_cursor_visible {
+            canvas.update_cursor(None);
         }
+        prev_cursor_visible = input.cursor_visible;
 
         boot::stall((tick_ms * 1000) as usize);
         now_ms = now_ms.saturating_add(tick_ms);
