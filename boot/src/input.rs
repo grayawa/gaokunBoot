@@ -73,7 +73,7 @@ pub struct InputManager {
     scr_h: i32,
     text_ex_handles: Vec<Handle>,
     text_handles: Vec<Handle>,
-    rel_ptr_handles: Vec<Handle>,
+    rel_ptr_handles: Vec<(Handle, bool)>,
     abs_ptr_handles: Vec<(Handle, u64, u64, u64, u64)>,
     /// Per-handle last raw (x, y, buttons) sample
     last_abs: Vec<Option<(u64, u64, u32)>>,
@@ -106,8 +106,10 @@ impl InputManager {
                 .map(|b| b.to_vec())
                 .unwrap_or_default(),
         );
-        // Only poll concrete hardware SimplePointer handles (skip ConSplitter which explodes delta * 65536)
-        let rel_ptr_handles: Vec<Handle> =
+        // Only poll concrete hardware SimplePointer handles (skip ConSplitter which explodes delta * 65536).
+        // Also record whether Z-axis is supported (mode.resolution[2] != 0): Huawei touchpad reports
+        // ResolutionZ == 0 yet puts non-zero Data[3] when left button is held, which UsbMouseDxe reads into dz!
+        let rel_raw: Vec<Handle> =
             boot::locate_handle_buffer(SearchType::ByProtocol(&Pointer::GUID))
                 .map(|b| {
                     let hw: Vec<Handle> = b
@@ -123,22 +125,28 @@ impl InputManager {
                 })
                 .unwrap_or_default();
 
-        // Reset and drain any stale relative pointer state before entering UI loop
-        for &handle in &rel_ptr_handles {
-            if let Ok(mut proto) = unsafe {
-                boot::open_protocol::<Pointer>(
-                    OpenProtocolParams {
-                        handle,
-                        agent: boot::image_handle(),
-                        controller: None,
-                    },
-                    OpenProtocolAttributes::GetProtocol,
-                )
-            } {
-                let _ = proto.reset(false);
-                let _ = proto.read_state();
-            }
-        }
+        // Reset, inspect supported axes, and drain any stale relative pointer state before entering UI loop
+        let rel_ptr_handles: Vec<(Handle, bool)> = rel_raw
+            .into_iter()
+            .map(|handle| {
+                let mut has_z = false;
+                if let Ok(mut proto) = unsafe {
+                    boot::open_protocol::<Pointer>(
+                        OpenProtocolParams {
+                            handle,
+                            agent: boot::image_handle(),
+                            controller: None,
+                        },
+                        OpenProtocolAttributes::GetProtocol,
+                    )
+                } {
+                    has_z = proto.mode().resolution[2] != 0;
+                    let _ = proto.reset(false);
+                    let _ = proto.read_state();
+                }
+                (handle, has_z)
+            })
+            .collect();
 
         let abs_raw: Vec<Handle> =
             boot::locate_handle_buffer(SearchType::ByProtocol(&AbsolutePointer::GUID))
@@ -238,7 +246,7 @@ impl InputManager {
                 while let Ok(Some(_)) = proto.read_key() {}
             }
         }
-        for &handle in &self.rel_ptr_handles {
+        for &(handle, _) in &self.rel_ptr_handles {
             if let Ok(mut proto) = unsafe {
                 boot::open_protocol::<Pointer>(
                     OpenProtocolParams {
@@ -408,7 +416,7 @@ impl InputManager {
         let denom = 20;
         let click_allowed = now_ms >= 300 && now_ms.saturating_sub(self.last_key_ms) >= 200;
 
-        for (idx, &handle) in self.rel_ptr_handles.iter().enumerate() {
+        for (idx, &(handle, has_z)) in self.rel_ptr_handles.iter().enumerate() {
             if let Ok(mut proto) = unsafe {
                 boot::open_protocol::<Pointer>(
                     OpenProtocolParams {
@@ -445,7 +453,8 @@ impl InputManager {
                         }
                     }
 
-                    if dz != 0 {
+                    // Per UEFI §12.5, ignore Z-axis if ResolutionZ == 0 (or while mouse button is held)
+                    if has_z && dz != 0 && dz.abs() <= 100 && !st.button[0] && !st.button[1] {
                         self.scroll_accum += dz;
                         if self.scroll_accum >= 10 {
                             events.push(InputEvent::MoveDown);
@@ -454,6 +463,8 @@ impl InputManager {
                             events.push(InputEvent::MoveUp);
                             self.scroll_accum = 0;
                         }
+                    } else if !has_z || st.button[0] || st.button[1] {
+                        self.scroll_accum = 0;
                     }
 
                     let left = st.button[0];
